@@ -4,32 +4,19 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
 import os
 import logging
 import uuid
-import httpx
-import bcrypt
 from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field
 from typing import List, Optional
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
-
-mongo_url = os.environ.get('MONGO_URL')
-db_name = os.environ.get('DB_NAME')
-
-if not mongo_url or not db_name:
-    logger.error("MONGO_URL or DB_NAME environment variables are missing!")
-    raise RuntimeError("Missing MONGO_URL or DB_NAME environment variables")
-
-client = AsyncIOMotorClient(mongo_url)
-db = client[db_name]
 
 app = FastAPI()
 api_router = APIRouter(prefix="/api")
@@ -45,68 +32,82 @@ class LoginRequest(BaseModel):
     email: str
     password: str
 
-class UserResponse(BaseModel):
-    user_id: str
-    email: str
-    name: str
-    picture: Optional[str] = None
+class StatusCheck(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    client_name: str
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
-class FavoriteRequest(BaseModel):
-    property_id: int
+class StatusCheckCreate(BaseModel):
+    client_name: str
 
-# ── Auth helpers ──
+# ── Health & Basic Routes ──
 
-SESSION_EXPIRY_DAYS = 7
+@api_router.get("/health")
+async def healthcheck():
+    return {"status": "ok"}
 
-async def create_session(user_id: str) -> str:
-    session_token = f"sess_{uuid.uuid4().hex}"
-    await db.user_sessions.insert_one({
-        "user_id": user_id,
-        "session_token": session_token,
-        "expires_at": datetime.now(timezone.utc) + timedelta(days=SESSION_EXPIRY_DAYS),
-        "created_at": datetime.now(timezone.utc),
-    })
-    return session_token
+@api_router.get("/")
+async def root():
+    return {"message": "Hello World"}
 
-async def get_current_user(request: Request) -> dict:
-    token = request.cookies.get("session_token")
-    if not token:
-        auth_header = request.headers.get("Authorization", "")
-        if auth_header.startswith("Bearer "):
-            token = auth_header[7:]
-    if not token:
-        raise HTTPException(status_code=401, detail="Not authenticated")
+@api_router.post("/status", response_model=StatusCheck)
+async def create_status_check(input: StatusCheckCreate):
+    return StatusCheck(client_name=input.client_name)
 
-    session = await db.user_sessions.find_one({"session_token": token}, {"_id": 0})
-    if not session:
-        raise HTTPException(status_code=401, detail="Invalid session")
+@api_router.get("/status", response_model=List[StatusCheck])
+async def get_status_checks():
+    return []
 
-    expires_at = session["expires_at"]
-    if isinstance(expires_at, str):
-        expires_at = datetime.fromisoformat(expires_at)
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-    if expires_at < datetime.now(timezone.utc):
-        raise HTTPException(status_code=401, detail="Session expired")
-
-    user = await db.users.find_one({"user_id": session["user_id"]}, {"_id": 0})
-    if not user:
-        raise HTTPException(status_code=401, detail="User not found")
-    return user
-
-def set_session_cookie(response: Response, token: str):
-    response.set_cookie(
-        key="session_token",
-        value=token,
-        httponly=True,
-        secure=True,
-        samesite="none",
-        path="/",
-        max_age=SESSION_EXPIRY_DAYS * 24 * 60 * 60,
-    )
-
-# ── Auth routes ──
+# ── Temporary placeholders (Database disabled) ──
 
 @api_router.post("/auth/register")
-async def register(req: RegisterRequest, response: Response):
-    existing = await db.users
+async def register(req: RegisterRequest):
+    raise HTTPException(status_code=503, detail="Database temporarily disabled")
+
+@api_router.post("/auth/login")
+async def login(req: LoginRequest):
+    raise HTTPException(status_code=503, detail="Database temporarily disabled")
+
+@api_router.get("/auth/me")
+async def get_me():
+    raise HTTPException(status_code=401, detail="Not authenticated")
+
+@api_router.post("/auth/logout")
+async def logout(response: Response):
+    response.delete_cookie(key="session_token", path="/", samesite="none", secure=True)
+    return {"message": "Logged out"}
+
+@api_router.get("/favorites")
+async def get_favorites():
+    return []
+
+app.include_router(api_router)
+app.include_router(notion_routes.router, prefix="/api")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ── Serve React frontend static files ──
+
+static_root = ROOT_DIR / "static"
+if (static_root / "static").is_dir():
+    app.mount("/static", StaticFiles(directory=str(static_root / "static")), name="static_assets")
+if (static_root / "videos").is_dir():
+    app.mount("/videos", StaticFiles(directory=str(static_root / "videos")), name="videos")
+
+@app.get("/{full_path:path}", include_in_schema=False)
+async def serve_react(full_path: str, request: Request):
+    if full_path.startswith("api/"):
+        raise HTTPException(status_code=404)
+    file_path = static_root / full_path
+    if file_path.exists() and file_path.is_file():
+        return FileResponse(str(file_path))
+    index_file = static_root / "index.html"
+    if index_file.exists():
+        return FileResponse(str(index_file))
+    return {"status": "ok"}
